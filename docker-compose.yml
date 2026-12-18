@@ -1,0 +1,14 @@
+services:
+  db:
+    container_name: fraud-pg
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: fraud_agent
+      POSTGRES_USER: fraud
+      POSTGRES_PASSWORD: fraud
+    ports:
+      - "5544:5432"                # 5544 on the Mac, avoids clashing with other local Postgres
+    volumes:
+      - fraud_db:/var/lib/postgresql/data
+volumes:
+  fraud_db:
