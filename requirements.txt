@@ -5,3 +5,4 @@ lightgbm
 jupyter
 psycopg[binary]
 pgvector
+mcp>=1.28,<2
