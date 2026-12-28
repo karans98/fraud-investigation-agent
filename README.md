@@ -120,8 +120,6 @@ What v2 showed:
 - Remaining misses were fraud cases scoring 0.057–0.092 with neutral or sub-moderate evidence (elevated velocity at 0.81–0.86 percentiles, below the 0.95 moderate bar). Lowering that bar would be tuning on this sample and would need another fresh confirmation; it also chases the threshold the ML score already optimises.
 - Small-n caveat unchanged: 100 cases, 10 fraud — counts over rates, 1–2 case differences are noise.
 
-TODO(karan): conclusion in your own words — would you ship this layer, and what would have to change for the agent to earn its cost?
-
 ## Known flaws and next steps
 
 - **Sub-moderate evidence:** v2 misses included elevated-but-sub-0.95 velocity percentiles. The moderate bar is a policy choice, not a learned optimum.
