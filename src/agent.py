@@ -46,7 +46,7 @@ from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 from pydantic import BaseModel, Field
 
-MAX_TOOL_CALLS = 6
+MAX_TOOL_CALLS = 7  # v2: +1 for history_evidence
 LOW, HIGH = 0.02, 0.50  # ambiguous band, notebook 2
 
 # Short policy the agent must apply. Thresholds chosen so only the
@@ -60,16 +60,23 @@ POLICY = {
     "velocity": "Velocity/device percentiles >= 0.99 are strong risk "
                 "evidence; 0.95-0.99 moderate. Percentiles near 0.5 "
                 "are the norm, not evidence either way.",
-    "missing": "Missing history (sentinel -1) is weak evidence alone; "
-               "it matters combined with other signals. Never treat "
-               "missing as safe or as fraud by itself.",
+    "missing": "Missing history (sentinel -1): in train, missing "
+               "prev_address (71% of applications) had fraud 1.42% vs "
+               "0.31% present; missing bank_months 1.63% vs 0.92%; "
+               "missing current_address the opposite, 0.33% vs 1.11%. "
+               "Missing prev_address AND bank_months together is a "
+               "moderate signal. One missing field alone is weak — "
+               "most applicants are missing prev_address. Never treat "
+               "missing as safe or as fraud by itself, and remember "
+               "the ML score already saw these fields.",
     "similar": "Similar past cases show resemblance only. Their "
                "outcomes are unknown to you; never claim similar "
                "cases were fraud or legitimate.",
     "verdict": "Reject needs at least two independent strong signals. "
                "One strong signal -> verify (step-up checks). "
-               "Approve only if ML score < 0.10 AND no strong signals "
-               "and typical percentiles. ML score >= 0.10 with neutral "
+               "Approve only if ML score < 0.10 AND no strong or "
+               "moderate (>=0.95 percentile) signals and typical "
+               "percentiles. One moderate signal -> verify.  ML score >= 0.10 with neutral "
                "tool evidence -> verify, never approve: the score uses "
                "29 features, tools show only a few, so neutral tool "
                "evidence does not erase a high score. Low velocity "
@@ -113,7 +120,7 @@ class State(TypedDict):
 SYSTEM = """You are a fraud-risk analyst investigating one bank-account
 application that an ML model scored in the ambiguous band. Gather
 evidence with tools before deciding. You MUST call
-velocity_device_evidence and similar_cases, and policy_lookup for the
+velocity_device_evidence, history_evidence and similar_cases, and policy_lookup for the
 verdict rules. Cite percentiles and distances, never raw values as if
 their size meant something. Percentile direction matters: a percentile
 near 1.0 means more extreme than almost all train applications (risk);
@@ -187,7 +194,7 @@ async def build_agent():
         tool_msgs = [m for m in state["messages"]
                      if getattr(m, "type", "") == "tool"]
         called = {getattr(m, "name", "") for m in tool_msgs}
-        required = {"velocity_device_evidence", "similar_cases"}
+        required = {"velocity_device_evidence", "history_evidence", "similar_cases"}
         if not required <= called:
             # No evidence, no verdict. A weak local model that skips
             # tools must abstain deterministically, not improvise
@@ -251,16 +258,28 @@ async def investigate_one(agent, app_id: int, score: float | None):
         r"percentile[^0-9]*([0-9]*\.?[0-9]+)",
         " ".join(verdict.get("evidence", [])), flags=re.I)]
     strong = any(p >= 0.99 for p in pcts)
+    moderate = [p for p in pcts if 0.95 <= p < 0.99]
+    # v2: moderate signals block forced approve. v1 forced approve
+    # over cited 0.9846 / 0.9548 percentiles — the guardrail only
+    # checked >=0.99, so real moderate evidence was overridden.
+    # Two moderates also floor the verdict at verify even if the
+    # LLM approved on its own.
     parse_fail = "Parse failure" in verdict.get("reasoning", "")
     if score is not None and not parse_fail:
         if score >= 0.10 and verdict["verdict"] == "approve":
             verdict["verdict"] = "verify"
             verdict["reasoning"] += (" [Guardrail: score >= 0.10, "
                 "approve overridden to verify.]")
-        elif score < 0.10 and not strong and verdict["verdict"] in ("verify", "abstain"):
+        elif (score < 0.10 and not strong and not moderate
+              and verdict["verdict"] in ("verify", "abstain")):
             verdict["verdict"] = "approve"
             verdict["reasoning"] += (" [Guardrail: score < 0.10 and no "
-                "strong signal in cited evidence, overridden to approve.]")
+                "strong/moderate signal in cited evidence, overridden "
+                "to approve.]")
+        if (len(moderate) >= 2 and verdict["verdict"] == "approve"):
+            verdict["verdict"] = "verify"
+            verdict["reasoning"] += (" [Guardrail v2: two moderate "
+                "signals, approve floored to verify.]")
     return {"app_id": app_id, "ml_score": score,
             "tool_calls": state["tool_calls_made"],
             **verdict}
@@ -321,3 +340,6 @@ if __name__ == "__main__":
 #   abstain costs human review. Verify when there is one real signal
 #   to check; abstain when evidence is thin/conflicting and there is
 #   nothing specific to verify.
+# v2 changes (after v1 eval, 100 cases): moderate >=0.95 blocks
+# forced approve; two moderates floor at verify; history_evidence
+# tool added; MAX_TOOL_CALLS 6->7.

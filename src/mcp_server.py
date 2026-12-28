@@ -102,6 +102,57 @@ def velocity_device_evidence(app_id: int) -> dict:
     }
 
 
+HISTORY_FIELDS = [
+    "prev_address_months_count",
+    "bank_months_count",
+    "current_address_months_count",
+    "credit_risk_score",
+]
+
+# Train-cohort fraud rates by missingness, from EDA (notebook 1).
+# DESIGN CHOICE: these are aggregate train statistics, like the
+# percentiles — not this case's label, so no label leakage. But
+# they hand the agent a pre-computed risk direction, which risks
+# double-counting: the ML score already used these fields (sentinel
+# kept explicit), so the agent may just re-derive the score.
+# Alternative: return missing flags only and let policy text carry
+# the direction. We return rates WITH cohort sizes so the agent
+# can weigh strength (credit_risk_score missing: 488 rows, 0 fraud
+# in full data — too few to call safe) and cite them.
+HISTORY_CONTEXT = {
+    "prev_address_months_count": {"missing_share": 0.71,
+        "fraud_missing": 0.0142, "fraud_present": 0.0031},
+    "bank_months_count": {"fraud_missing": 0.0163,
+        "fraud_present": 0.0092},
+    "current_address_months_count": {"fraud_missing": 0.0033,
+        "fraud_present": 0.0111},
+    "credit_risk_score": {"fraud_missing": None,
+        "note": "only 488 missing rows, 0 fraud — too few to rule on"},
+}
+
+
+def history_evidence(app_id: int) -> dict:
+    """Missing-history (sentinel -1) evidence for one application.
+
+    Returns per-field missing flag plus train-cohort fraud-rate
+    context. Missingness was the strongest EDA signal family
+    (prev_address missing: 1.42% fraud vs 0.31% present) and v1's
+    tools could not see it at all.
+    """
+    exprs = ", ".join(f"(features->>'{f}')::float AS {f}"
+                      for f in HISTORY_FIELDS)
+    with _connect() as conn:
+        row = conn.execute(
+            f"SELECT {exprs} FROM applications WHERE app_id = %s",
+            (app_id,)).fetchone()
+    if row is None:
+        return {"error": f"no application with app_id={app_id}"}
+    return {f: {"missing": row[f] == -1,
+                "value": None if row[f] == -1 else row[f],
+                "train_context": HISTORY_CONTEXT[f]}
+            for f in HISTORY_FIELDS}
+
+
 def similar_cases(app_id: int, k: int = 5) -> list:
     """Nearest past applications by scaled numeric profile.
 
@@ -144,6 +195,7 @@ def label_wall_check() -> str:
 def _smoke_test() -> None:
     print(get_application(42)["app_id"], get_application(42)["split"])
     print(velocity_device_evidence(42))
+    print(history_evidence(42))
     print(similar_cases(42))
     print(label_wall_check())
 
@@ -158,6 +210,7 @@ def main() -> None:
     # Docstrings become the tool descriptions the model sees.
     mcp.tool()(get_application)
     mcp.tool()(velocity_device_evidence)
+    mcp.tool()(history_evidence)
     mcp.tool()(similar_cases)
     mcp.run(transport="stdio")
 

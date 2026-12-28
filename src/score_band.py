@@ -12,7 +12,9 @@ app_id is the row number, matching notebook 3's load.
 Run: uv run python src/score_band.py
 """
 
+import argparse
 import json
+from pathlib import Path
 
 import lightgbm as lgb
 import numpy as np
@@ -26,6 +28,13 @@ SENTINEL_COLS = ["prev_address_months_count",
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out", default="data/band_cases.json")
+    ap.add_argument("--exclude", default=None,
+                    help="results.jsonl whose app_ids to exclude "
+                         "(v2: evals/results.jsonl, the v1 cases)")
+    args = ap.parse_args()
     df = pd.read_csv("data/Base.csv")
     df["app_id"] = range(len(df))
     train, val, test = (df[df.month <= 4], df[df.month == 5],
@@ -43,7 +52,7 @@ def main() -> None:
         return X
 
     model = lgb.LGBMClassifier(n_estimators=1000, learning_rate=0.05,
-                               num_leaves=63, random_state=42)
+                               num_leaves=63, random_state=42)  # model seed fixed: same recipe as notebook 2/v1; --seed only changes sampling
     model.fit(prep(train), train.fraud_bool,
               eval_X=prep(val), eval_y=val.fraud_bool,
               eval_metric="average_precision",
@@ -54,6 +63,11 @@ def main() -> None:
     scores = model.predict_proba(prep(test))[:, 1]
     band = test.assign(score=scores)
     band = band[(band.score >= LOW) & (band.score < HIGH)]
+    if args.exclude and Path(args.exclude).exists():
+        seen = {json.loads(l)["app_id"] for l in
+                Path(args.exclude).read_text().splitlines() if l.strip()}
+        band = band[~band.app_id.isin(seen)]
+        print(f"excluded {len(seen)} v1 app_ids; band now {len(band)}")
     print(f"test band: {len(band)} cases "
           f"({len(band) / len(test):.2%} of test; notebook 2: 8.96%)")
 
@@ -63,14 +77,19 @@ def main() -> None:
                                          duplicates="drop"))
               .groupby("decile", observed=True)
               .apply(lambda g: g.sample(min(10, len(g)),
-                                        random_state=42),
+                                        random_state=args.seed),
                      include_groups=False)
+              .reset_index(drop=True)
+              # Shuffle (seeded): groupby leaves rows sorted by
+              # decile, so file order must not encode score order
+              # for the demo or the eval run.
+              .sample(frac=1, random_state=args.seed)
               .reset_index(drop=True))
     cases = [{"app_id": int(r.app_id), "score": round(float(r.score), 4)}
              for r in sample.itertuples()]
-    with open("data/band_cases.json", "w") as f:
+    with open(args.out, "w") as f:
         json.dump(cases, f, indent=2)
-    print(f"wrote {len(cases)} band cases to data/band_cases.json "
+    print(f"wrote {len(cases)} band cases to {args.out} "
           "(gitignored with data/; no labels in the file)")
 
 

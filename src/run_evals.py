@@ -35,8 +35,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))  # src/, for agent import
 from agent import build_agent, investigate_one  # noqa: E402
 
-RESULTS = Path("evals/results.jsonl")
-CASES = Path("data/band_cases.json")
+RESULTS = Path("evals/results.jsonl")  # overridden by --results
+CASES = Path("data/band_cases.json")  # overridden by --cases
 
 
 def model_name() -> str:
@@ -112,9 +112,13 @@ async def main() -> None:
     ap.add_argument("--delay", type=float, default=4.0,
                     help="seconds between cases (free-tier pacing; "
                          "use 0 for local Ollama)")
+    ap.add_argument("--cases", default="data/band_cases.json")
+    ap.add_argument("--results", default="evals/results.jsonl")
     ap.add_argument("--force", action="store_true",
                     help="delete existing results and start over")
     args = ap.parse_args()
+    global RESULTS, CASES
+    RESULTS, CASES = Path(args.results), Path(args.cases)
 
     if args.force and RESULTS.exists():
         RESULTS.unlink()

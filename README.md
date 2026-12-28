@@ -2,7 +2,7 @@
 
 **Does an LLM agent improve fraud decisions?** ML scores every application. An LLM agent investigates only the ambiguous ones gathering evidence via MCP tools, citing it, and recommending approve / reject / verify / abstain. Evals measure whether that second layer beats ML-only thresholding on the same cases.
 
-Short answer from the first eval run: **not yet.** On 100 ambiguous-band cases the agent matched, but did not beat, the ML-only baseline at equal cost. Details below — the machinery works; the tool evidence turned out to be largely neutral inside the band.
+Short answer after two eval runs: **not yet.** V1 matched ML-only exactly; v2 fixes improved recall on fresh cases but still trail the ML score threshold at equal cost. Details below — the machinery works; the tool evidence turned out to be largely neutral inside the band.
 
 ## Architecture
 
@@ -19,6 +19,7 @@ Ambiguous band (0.02–0.50, ~9% of applications)
 LangGraph agent ── MCP tools (read-only, label-walled) ──► Postgres + pgvector
         │            get_application
         │            velocity_device_evidence (train-cohort percentiles)
+            history_evidence (missing-history signals, v2)
         │            similar_cases (train split only)
         │            policy_lookup
         ▼
@@ -62,11 +63,11 @@ Postgres + pgvector (Docker). Applications and labels live in separate tables; t
 
 ## Agent
 
-Explicit LangGraph state graph (investigate → tools loop → structured verdict), max 6 tool calls enforced in routing. Tools are served by an MCP server (`src/mcp_server.py`) running as a subprocess under `agent_ro`, so the label wall holds end to end.
+Explicit LangGraph state graph (investigate → tools loop → structured verdict), max 7 tool calls (6 in v1; +1 for history_evidence in v2) enforced in routing. Tools are served by an MCP server (`src/mcp_server.py`) running as a subprocess under `agent_ro`, so the label wall holds end to end.
 
 - **Structured verdict** (approve / reject / verify / abstain) with cited evidence, so evals can score it mechanically.
 - **Policy** (`policy_lookup`, keyword match over policy text — v1; RAG over policy docs is a planned upgrade): percentiles ≥0.99 are strong signals; reject needs two independent strong signals; one strong signal → verify.
-- **Deterministic guardrail:** the LLM investigates and cites; code enforces the approve boundary. Approve only if ML score < 0.10 with no strong signal in cited evidence; a score ≥0.10 approve is overridden to verify — the score uses 29 features, the tools show only a few, so neutral tool evidence doesn't erase a high score. Overrides are appended to the reasoning, so they're auditable in the results.
+- **Deterministic guardrail:** the LLM investigates and cites; code enforces the approve boundary. Approve only if ML score < 0.10 with no strong or moderate signal in cited evidence (v2: moderate = percentile 0.95–0.99 blocks the forced approve; two moderates floor an approve to verify); a score ≥0.10 approve is overridden to verify — the score uses 29 features, the tools show only a few, so neutral tool evidence doesn't erase a high score. Overrides are appended to the reasoning, so they're auditable in the results.
 - **Abstention is a real verdict.** If the model skips its evidence tools, the graph abstains deterministically (no evidence, no verdict). A structured-output parse failure also abstains, but labelled distinctly so evals don't conflate formatting failure with judgement.
 - **Model:** Gemini `gemini-3.5-flash-lite` via `GOOGLE_API_KEY` (environment only, never committed), with local Ollama `llama3.1` as fallback. Note the lite model ignores temperature, so verdicts are non-deterministic across runs — the model name is recorded per eval row.
 - A percentile-direction error found in demo runs (low velocity percentile read as a risk signal) was fixed in the system prompt before the eval run; percentile direction is now stated explicitly.
@@ -95,11 +96,38 @@ What the run showed:
 - **The LLM defaulted to verify-everything** (it wanted to verify nearly every legit case too); the deterministic guardrail, not LLM judgement, drove the final verdicts. Without the guardrail there would be no triage value; with it, low-score cases approve by code.
 - Small-n caveat: 100 cases with 9 fraud means wide confidence intervals. Counts are reported alongside rates, and 1–2 case differences vs baseline are noise, not wins.
 
+## Evals — v2 (fresh sample)
+
+V1 failures drove two fixes: moderate signals (0.95–0.99) now block the guardrail's forced approve, and a new `history_evidence` MCP tool surfaces missing-history fields (`prev_address_months_count`, `bank_months_count`, `current_address_months_count`, `credit_risk_score`) with train-cohort fraud-rate context. Because those fixes were tuned on the v1 cases, v2 was evaluated on a **fresh 100-case sample** (seed 7, v1 app_ids excluded, model recipe/seed unchanged). 10 fraud (10.0%). Full output in `evals/summary_v2.md`, per-case verdicts in `evals/results_v2.jsonl`.
+
+| Verdict | Legit | Fraud |
+|---|---|---|
+| Approve | 75 | 4 |
+| Verify | 14 | 5 |
+| Reject | 0 | 0 |
+| Abstain | 1 | 1 |
+
+Agent as a policy (reject+verify = intervene): blocked 19, **caught 5 of 10 fraud, 14 legit blocked** (precision 0.26).
+ML-only on the same 100 cases at threshold 0.10: blocked 17, **caught 6 of 10, 11 legit blocked** (precision 0.35).
+ML-only at threshold 0.20 catches 5 of 10 while blocking only 2 legit.
+
+Evidence grounding: 99/100 verdicts fully cited. Mean 5.0 tool calls per case. Abstains: 1 evidence, 1 parse failure (a ~19-minute network stall, labelled separately as designed).
+
+What v2 showed:
+
+- **The fixes helped vs v1** (2/9 caught at 16 legit blocked → 5/10 at 14), confirmed on cases the fixes were not tuned on. Moderate-signal cases (e.g. `device_distinct_emails_8w` at 0.9846) now stay at verify instead of being forced to approve.
+- **The agent still does not beat ML-only at equal cost.** The score remains the best signal inside the band; tool evidence — including missing-history, which the score already saw — mostly re-derives it rather than adding discrimination.
+- Remaining misses were fraud cases scoring 0.057–0.092 with neutral or sub-moderate evidence (elevated velocity at 0.81–0.86 percentiles, below the 0.95 moderate bar). Lowering that bar would be tuning on this sample and would need another fresh confirmation; it also chases the threshold the ML score already optimises.
+- Small-n caveat unchanged: 100 cases, 10 fraud — counts over rates, 1–2 case differences are noise.
+
+TODO(karan): conclusion in your own words — would you ship this layer, and what would have to change for the agent to earn its cost?
+
 ## Known flaws and next steps
 
-- **Moderate signals forced to approve:** the guardrail only checks for strong signals (≥0.99), so cases with moderate evidence (0.95–0.99, e.g. `device_distinct_emails_8w` at the 0.9846 percentile — including one missed fraud case) were overridden to approve. Fix: moderate signal blocks the forced approve.
-- **Richer tools:** the strongest EDA signals were missing-history fields (`prev_address_months_count`, `bank_months_count`), which the current tools don't surface. Adding a missing-history evidence tool is the most promising way to give the agent information the score hasn't already used up.
-- **Eval hygiene:** this 100-case set becomes a validation set the moment fixes are tuned on it. Improvements get confirmed on a fresh sample from the band, not re-reported on the same cases.
+- **Sub-moderate evidence:** v2 misses included elevated-but-sub-0.95 velocity percentiles. The moderate bar is a policy choice, not a learned optimum.
+- **Double-counting:** history evidence overlaps features the ML score already used, so the agent can re-derive the score instead of adding information. Tools that surface genuinely new information (external verification results, document checks) are where an agent layer would plausibly earn its cost.
+- **Eval hygiene:** each 100-case set becomes a validation set the moment fixes are tuned on it. Improvements get confirmed on a fresh sample, not re-reported on the same cases (v2 followed this; any v3 must too).
+- **Fairness stress test (planned):** BAF ships bias-injected variants (age/income/employment/housing). Running the policy on Variant I would test whether verify/reject rates concentrate by age beyond fraud share — a stronger check than the age slice in `evaluate.py`.
 - **Stronger model / determinism:** a model that respects temperature 0 would make verdicts reproducible and separate judgement quality from sampling luck.
 
 ## How to run
@@ -127,6 +155,12 @@ uv run python src/agent.py --demo
 uv run python src/run_evals.py --limit 5   # smoke-check first
 uv run python src/run_evals.py
 uv run python src/evaluate.py              # writes evals/summary.md
+
+# 7. V2 fresh-sample eval (excludes v1 cases)
+uv run python src/score_band.py --seed 7 --out data/band_cases_v2.json --exclude evals/results.jsonl
+uv run python src/run_evals.py --cases data/band_cases_v2.json --results evals/results_v2.jsonl --limit 5
+uv run python src/run_evals.py --cases data/band_cases_v2.json --results evals/results_v2.jsonl
+uv run python src/evaluate.py --results evals/results_v2.jsonl --summary evals/summary_v2.md
 ```
 
 ## Repo structure
@@ -143,7 +177,9 @@ src/
   run_evals.py          run agent over band cases, incremental results
   evaluate.py           join labels post-run, compare vs ML-only baseline
 evals/
-  results.jsonl         per-case verdicts, evidence, latency, model
-  summary.md            eval summary vs ML-only baseline
+  results.jsonl         v1 per-case verdicts, evidence, latency, model
+  summary.md            v1 eval summary vs ML-only baseline
+  results_v2.jsonl      v2 fresh-sample per-case verdicts
+  summary_v2.md         v2 eval summary, incl. vs-v1 comparison
 docker-compose.yml      Postgres + pgvector
 ```

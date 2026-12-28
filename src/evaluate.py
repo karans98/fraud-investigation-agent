@@ -29,6 +29,7 @@ Run (from repo root, after run_evals.py):
 Writes evals/summary.md as well as printing.
 """
 
+import argparse
 import json
 import re
 from pathlib import Path
@@ -86,12 +87,21 @@ def grounded(evidence) -> bool:
     claim until a human reads it."""
     if not evidence:
         return False
-    cite = re.compile(r"percentile|distance|policy|signal|0\.\d",
+    cite = re.compile(r"percentile|distance|policy|signal|missing|history|0\.\d",
                       re.IGNORECASE)
     return all(cite.search(str(item)) for item in evidence)
 
 
+V1 = {"n": 100, "fraud": 9, "caught": 2, "legit_blocked": 16,
+      "note": "v1 agent intervene = ML-only t=0.10 identical"}
+
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--results", default="evals/results.jsonl")
+    ap.add_argument("--summary", default="evals/summary.md")
+    args = ap.parse_args()
+    global RESULTS, SUMMARY
+    RESULTS, SUMMARY = Path(args.results), Path(args.summary)
     res = load_results()
     df = res.merge(load_labels(res.app_id), on="app_id", how="left")
     assert df.fraud_bool.notna().all(), "label join failed"
@@ -186,9 +196,26 @@ def main() -> None:
         "concentrate in one age band beyond its fraud share; with "
         "n=100 this is a smoke check, not a fairness proof.")
 
+    out()
+    out("## vs v1 (different cases — compare rates, not counts)")
+    inter = prf(df.verdict.isin(["reject", "verify"]), df.fraud_bool)
+    out(f"v1: caught {V1['caught']}/{V1['fraud']} fraud, "
+        f"{V1['legit_blocked']} legit blocked ({V1['note']})")
+    out(f"this run: caught {inter['fraud_caught']}/{n_fraud} fraud, "
+        f"{inter['legit_blocked']} legit blocked. Improvement = "
+        "more fraud caught at similar legit-blocked, on FRESH cases "
+        "the v2 fixes were not tuned on. 1-2 case differences = noise.")
     SUMMARY.parent.mkdir(parents=True, exist_ok=True)
     SUMMARY.write_text("\n".join(lines) + "\n")
     print(f"\nwrote {SUMMARY}")
+
+    # Trap: if you read the failures, tweak the prompt, and re-run,
+    # the second run is no longer an unbiased eval of the same
+    # system — it is tuned on its own test set. That is fine as
+    # iteration, but report it honestly: "prompt v2 after failure
+    # analysis on the same 100 cases" and ideally confirm on a
+    # fresh sample (score_band.py with a different seed) before
+    # claiming the improvement generalises.
 
 
 if __name__ == "__main__":
